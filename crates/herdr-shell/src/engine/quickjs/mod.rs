@@ -6163,6 +6163,12 @@ globalThis.__gpui = (() => {
     return this;
   };
 
+  // HERDR: an animated image played on the clock every view shares, natively.
+  methods.sprite = function () {
+    __apply(this.__id, "sprite", []);
+    return this;
+  };
+
   // Announced, not laid out: `axis` sets the semantic orientation of a
   // grouping container and never turns it into a row or a column. Checked here
   // so a typo reports at the call site instead of silently announcing the
@@ -8615,6 +8621,7 @@ impl ShellRuntime {
             | "spring"
             | "frames"
             | "spin"
+            | "sprite"
             | "loop" => {
                 let bridged = args.values(method)?;
                 let name = match method {
@@ -8672,6 +8679,7 @@ impl ShellRuntime {
                     "spring" => "spring",
                     "frames" => "frames",
                     "spin" => "spin",
+                    "sprite" => "sprite",
                     "loop" => "loop",
                     "href" => "href",
                     "drag_paths" => "drag_paths",
