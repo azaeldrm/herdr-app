@@ -192,6 +192,7 @@ pub struct Img {
     source: ImageSource,
     style: ImageStyle,
     image_cache: Option<AnyImageCache>,
+    synced: bool,
 }
 
 /// Create a new image element.
@@ -202,6 +203,7 @@ pub fn img(source: impl Into<ImageSource>) -> Img {
         source: source.into(),
         style: ImageStyle::default(),
         image_cache: None,
+        synced: false,
     }
 }
 
@@ -213,6 +215,14 @@ impl Img {
             "avif", "jpg", "jpeg", "png", "gif", "webp", "tif", "tiff", "tga", "dds", "bmp", "ico",
             "hdr", "exr", "pbm", "pam", "ppm", "pgm", "ff", "farbfeld", "qoi", "svg",
         ]
+    }
+
+    /// HERDR: Plays an animated image on the app's synced animation clock, so its copies stay in
+    /// step and rendering it again never restarts it. The window presents each frame without
+    /// rendering the view (see [`Window::paint_image_animation`]).
+    pub fn synced(mut self) -> Self {
+        self.synced = true;
+        self
     }
 
     /// Sets the image cache for the current node.
@@ -315,6 +325,7 @@ impl Element for Img {
                         Some(Ok(mut data)) => {
                             // HERDR: decode animated frames lazily only when displayed and motion is enabled.
                             if global_id.is_some()
+                                && !self.synced
                                 && data.has_animation()
                                 && !cx.reduce_motion()
                                 && let Some(Ok(animation)) = window
@@ -332,7 +343,7 @@ impl Element for Img {
 
                             if let Some(state) = &mut state {
                                 state.frame_index = state.frame_index.min(max_frame_index);
-                                if frame_count > 1 && !cx.reduce_motion() {
+                                if frame_count > 1 && !self.synced && !cx.reduce_motion() {
                                     if window.is_window_active() {
                                         let current_time = Instant::now();
                                         if let Some(last_frame_time) = state.last_frame_time {
@@ -394,6 +405,7 @@ impl Element for Img {
                             }
 
                             if global_id.is_some()
+                                && !self.synced
                                 && data.frame_count() > 1
                                 && window.is_window_active()
                                 && !cx.reduce_motion()
@@ -499,16 +511,41 @@ impl Element for Img {
                         .object_fit
                         .get_bounds(bounds, data.size(layout_state.frame_index));
                     let corner_radii = style.corner_radii.to_pixels(window.rem_size());
-                    window
-                        .paint_image(
+                    let grayscale = self.style.grayscale;
+                    if self.synced && !cx.reduce_motion() {
+                        // Asked for only in sight: frames that aren't painted are soon dropped, and
+                        // every later render would decode them again.
+                        let in_sight = !bounds.intersect(&window.content_mask().bounds).is_empty();
+                        let data = if in_sight
+                            && data.has_animation()
+                            && let Some(Ok(animation)) = window.image_asset::<ImageAnimationLoader>(
+                                &AnimationSource(data.clone()),
+                                true,
+                                cx,
+                            ) {
+                            animation
+                        } else {
+                            data
+                        };
+                        window.paint_image_animation(
+                            bounds,
+                            new_bounds,
+                            corner_radii,
+                            data,
+                            grayscale,
+                            cx,
+                        )
+                    } else {
+                        window.paint_image(
                             bounds,
                             new_bounds,
                             corner_radii,
                             data,
                             layout_state.frame_index,
-                            self.style.grayscale,
+                            grayscale,
                         )
-                        .log_err();
+                    }
+                    .log_err();
                 } else if let Some(replacement) = &mut layout_state.replacement {
                     replacement.paint(window, cx);
                 }

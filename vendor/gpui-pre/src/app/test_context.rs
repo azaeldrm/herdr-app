@@ -888,6 +888,12 @@ pub struct VisualTestContext {
 }
 
 impl VisualTestContext {
+    /// HERDR: Delivers the frame the window asked its platform for, as a compositor would. False
+    /// when it asked for none, so the window is idle.
+    pub fn simulate_scheduled_frame(&self) -> bool {
+        self.cx.test_window(self.window).simulate_scheduled_frame()
+    }
+
     /// Provides a `Window` and `App` for the duration of the closure.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
         self.cx
