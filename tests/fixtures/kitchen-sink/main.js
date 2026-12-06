@@ -847,6 +847,7 @@ export default class KitchenSink extends View {
           .h(32)
           .gap(4)
           .child(svg("icon.svg").size(16).spin(1200))
+          .child(image("pixel.png").size(16).sprite())
           .child(image("pixel.png").size(16).loop("opacity", { from: 0.5, to: 1, period: 1000 }))
           .child(div().frames(["-", "\\", "|", "/"], 100))
           .child(window.paint_path(fillPath, grad).size(24))

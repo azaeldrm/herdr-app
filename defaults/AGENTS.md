@@ -1295,7 +1295,9 @@ Rules:
   spinner costs real battery. Use `.frames(["⠋", "⠙", …], 90)` (shows
   each string in turn as the element's text), `svg(arc).spin(900)` (turns
   an icon once every 900 ms: a ring spinner, e.g.
-  `mods/workspace-chrome/spinner.svg`), or `.loop("opacity", { from:
+  `mods/workspace-chrome/spinner.svg`), `image("mods/x/orb.webp").sprite()`
+  (plays an animated WebP or GIF without redrawing anything: the cheapest
+  for pictures, and a redraw never restarts it), or `.loop("opacity", { from:
   0.4, to: 1, period: 1200 })` (also width, height, left, top), and
   `.transition(...)` for changes: they run without your script and stop
   when not shown. Timers are for data (a clock, a fetch), and only as often

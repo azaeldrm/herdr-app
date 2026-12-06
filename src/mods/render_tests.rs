@@ -1513,6 +1513,138 @@ fn animated_images_advance_with_explicit_and_implicit_ids(cx: &mut TestAppContex
     }
 }
 
+/// A window showing one mod view, cached, that renders `body`, with `CLIP` in it replaced by the
+/// address of a GIF of one frame per delay in `delays`.
+fn sprite_window<'a>(cx: &'a mut TestAppContext, delays: &'static [u32], body: &str) -> (Rc<ShellRuntime>, &'a mut gpui::VisualTestContext) {
+    use gpui::{Styled as _, http_client::{AsyncBody, FakeHttpClient, Response}};
+    use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+
+    struct CachedRoot(gpui::AnyView);
+    impl gpui::Render for CachedRoot {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            self.0.clone().cached(gpui::StyleRefinement::default().size_full())
+        }
+    }
+    cx.update(herdr_shell::init);
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = GifEncoder::new(&mut bytes);
+        for (index, delay) in delays.iter().enumerate() {
+            let pixels = RgbaImage::from_pixel(2, 2, Rgba([index as u8 * 40, 0, 0, 255]));
+            encoder.encode_frame(Frame::from_parts(pixels, 0, 0, Delay::from_numer_denom_ms(*delay, 1))).unwrap();
+        }
+    }
+    cx.update(|cx| cx.set_http_client(FakeHttpClient::create(move |_| {
+        let bytes = bytes.clone();
+        async move { Ok(Response::builder().status(200).body(AsyncBody::from(bytes)).unwrap()) }
+    })));
+    let staged = Staged::new();
+    let body = body.replace("CLIP", &format!("image('https://images.example/clip-{}.gif')", delays.len()));
+    std::fs::write(staged.0.join("main.js"), format!(
+        "import {{ View, image, div }} from 'gpui-kit'; export default class Demo extends View {{ render() {{ return {body}; }} }}"
+    )).unwrap();
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let context = cx.add_empty_window();
+    let view = context.update(|window, cx| runtime.try_load(&staged.0, window, cx).unwrap().read(cx).content().clone());
+    context.update(|window, cx| {
+        window.replace_root(cx, |_, _| CachedRoot(view));
+        window.activate_window();
+    });
+    context.run_until_parked();
+    (runtime, context)
+}
+
+/// Delivers frames until the window asks for no more right now, and answers how many it took.
+fn settle_frames(context: &mut gpui::VisualTestContext) -> usize {
+    context.run_until_parked();
+    let mut frames = 0;
+    while context.simulate_scheduled_frame() {
+        frames += 1;
+        assert!(frames < 20, "the window keeps asking for frames between an image's frames");
+        context.run_until_parked();
+    }
+    frames
+}
+
+/// Which frames of the window's one animated image are in the atlas, with the one on screen.
+fn sprite_frames(context: &mut gpui::VisualTestContext) -> (Vec<usize>, usize) {
+    context.update(|window, _| {
+        let clip = window.displayed_images().into_iter().find(|image| image.frame_count() > 1).expect("the clip is decoded");
+        let kept = (0..clip.frame_count()).filter(|frame| window.has_image_frame_atlas_entry(&clip, *frame)).collect();
+        (kept, window.animated_image_frames()[0])
+    })
+}
+
+#[gpui::test]
+fn a_sprite_plays_each_frame_for_its_delay_without_rebuilding_its_view(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let (runtime, context) = sprite_window(cx, &[20, 50, 30, 100], "div().flex().flex_col().child(CLIP.sprite().size(20)).child(CLIP.sprite().size(20))");
+    settle_frames(context);
+    let mut at = sprite_frames(context).1;
+    while at != 0 {
+        context.executor().advance_clock(Duration::from_millis(1));
+        settle_frames(context);
+        at = sprite_frames(context).1;
+    }
+    let built = runtime.read_metrics().materializations();
+    let mut shown = Vec::new();
+    for _ in 0..400 {
+        context.executor().advance_clock(Duration::from_millis(1));
+        settle_frames(context);
+        let (kept, frame) = sprite_frames(context);
+        assert!(kept.contains(&frame));
+        assert!(kept.len() <= 3, "only the frames on screen or just replaced stay in the atlas: {kept:?}");
+        let frames = context.update(|window, _| window.animated_image_frames());
+        assert_eq!(frames, [frame, frame], "copies stay in step");
+        match shown.last_mut() {
+            Some((last, ms)) if *last == frame => *ms += 1,
+            _ => shown.push((frame, 1)),
+        }
+    }
+    assert_eq!(shown[1..5], [(1, 50), (2, 30), (3, 100), (0, 20)]);
+    assert_eq!(runtime.read_metrics().materializations(), built, "a frame must not build the view");
+}
+
+#[gpui::test]
+fn a_sprite_keeps_its_place_when_its_window_redraws(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let (_runtime, context) = sprite_window(cx, &[50, 50, 50, 50, 50, 50], "CLIP.sprite().size(20)");
+    settle_frames(context);
+    let before = sprite_frames(context).1;
+    for step in 1..=12 {
+        context.executor().advance_clock(Duration::from_millis(50));
+        settle_frames(context);
+        if step % 3 == 0 {
+            context.update(|window, _| window.refresh());
+            context.run_until_parked();
+        } else {
+            context.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        let (kept, frame) = sprite_frames(context);
+        assert_eq!(frame, (before + step) % 6);
+        assert!(kept.contains(&frame), "a replayed sprite must not show a tile that was freed");
+    }
+}
+
+#[gpui::test]
+fn sprites_out_of_sight_still_or_with_reduced_motion_ask_for_no_frames(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    for (delays, body, reduce) in [
+        (&[20, 20, 20][..], "div().h(40).overflow_hidden().child(div().flex().flex_col().child(div().h(60).flex_none()).child(CLIP.sprite().size(20).flex_none()))", false),
+        (&[20][..], "CLIP.sprite().size(20)", false),
+        (&[20, 20, 20][..], "CLIP.sprite().size(20)", true),
+    ] {
+        cx.update(|cx| cx.set_reduce_motion(reduce));
+        let (_runtime, context) = sprite_window(cx, delays, body);
+        settle_frames(context);
+        assert!(context.update(|window, _| window.animated_image_frames()).is_empty(), "{delays:?} {body} {reduce}");
+        let source = gpui::Resource::Uri(format!("https://images.example/clip-{}.gif", delays.len()).into());
+        assert!(delays.len() == 1 || !context.update(|_, cx| cx.image_animation_loaded(&source)), "its frames must not be decoded: {delays:?} {body} {reduce}");
+        context.executor().advance_clock(Duration::from_millis(500));
+        assert_eq!(settle_frames(context), 0, "{body}");
+    }
+}
+
 #[gpui::test]
 fn settings_keep_notes_in_the_whats_new_window(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);

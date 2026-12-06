@@ -313,6 +313,8 @@ struct Behavior {
     loops: SmallVec<[Loop; 1]>,
     /// HERDR: `spin(ms)`: an svg turning once every `ms`.
     spin: Option<f64>,
+    /// HERDR: `sprite()`: an animated image played on the shared clock.
+    sprite: bool,
     disabled: bool,
     selectable: Option<bool>,
     text_scrollable: Option<bool>,
@@ -1802,7 +1804,11 @@ fn materialize_media_component(
             if let gpui::ImageSource::Resource(gpui::Resource::Embedded(path)) = &mut source {
                 *path = crate::AppAssets::cache_key(path);
             }
-            let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
+            let mut image = gpui::img(source);
+            if behavior.sprite {
+                image = image.synced();
+            }
+            let mut image = image.id(element_id(id, behavior.key.clone()));
             image.style().refine(&refinement);
             image.into_any_element()
         }
@@ -3107,6 +3113,9 @@ pub(in crate::materialize) fn resolve_ops(
                 if let [Bridged::Number(ms)] = args.as_slice() {
                     behavior.spin = Some(ms.max(100.0));
                 }
+            }
+            SpecOp::Method("sprite", _) => {
+                behavior.sprite = true;
             }
             SpecOp::Method("frames", args) => {
                 if let [Bridged::Number(ms), list @ ..] = args.as_slice() {
