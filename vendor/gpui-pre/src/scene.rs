@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
     NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree,
+    bounds_tree::BoundsTree, image_animation::ImageAnimation,
 };
 use smallvec::SmallVec;
 use std::{
@@ -65,6 +65,7 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    pub(crate) image_animations: Vec<ImageAnimation>,
 }
 
 #[expect(missing_docs)]
@@ -84,6 +85,7 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        self.image_animations.clear();
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -222,7 +224,7 @@ impl Scene {
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
-    fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+    pub(crate) fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
@@ -293,6 +295,11 @@ impl Scene {
                             prev_scene.animations.get(sprite.animation.0 as usize)
                     {
                         self.insert_animated_sprite(*sprite, *animation);
+                    } else if let Primitive::PolychromeSprite(sprite) = primitive
+                        && let Some(animation) =
+                            prev_scene.image_animations.get(sprite.animation.index())
+                    {
+                        self.insert_animated_image(*sprite, animation.replayed());
                     } else {
                         self.insert_primitive(primitive.clone());
                     }
@@ -332,6 +339,7 @@ impl Scene {
                 }
             }
         }
+        self.locate_image_animations();
     }
 
     /// Drops every occurrence of a native view but the one painted first,
@@ -1084,6 +1092,14 @@ pub struct SpriteAnimationId(u32);
 impl SpriteAnimationId {
     /// No animation.
     pub const NONE: Self = Self(u32::MAX);
+
+    pub(crate) fn new(index: usize) -> Self {
+        Self(index as u32)
+    }
+
+    pub(crate) fn index(self) -> usize {
+        self.0 as usize
+    }
 }
 
 impl Default for SpriteAnimationId {
@@ -1149,7 +1165,8 @@ impl From<SubpixelSprite> for Primitive {
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
     pub order: DrawOrder,
-    pub pad: u32,
+    // HERDR: what plays this sprite's image, in what was padding.
+    pub animation: SpriteAnimationId,
     pub tile: AtlasTile,
     pub grayscale: PaddedBool32,
     pub opacity: f32,

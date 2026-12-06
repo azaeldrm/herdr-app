@@ -47,6 +47,7 @@ mod path_builder;
 mod path_winding;
 mod platform;
 mod platform_scheduler;
+mod image_animation;
 mod scene;
 mod shared_uri;
 mod spring;
