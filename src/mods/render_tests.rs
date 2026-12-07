@@ -1513,18 +1513,21 @@ fn animated_images_advance_with_explicit_and_implicit_ids(cx: &mut TestAppContex
     }
 }
 
+struct CachedRoot(gpui::AnyView);
+
+impl gpui::Render for CachedRoot {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::Styled as _;
+        self.0.clone().cached(gpui::StyleRefinement::default().size_full())
+    }
+}
+
 /// A window showing one mod view, cached, that renders `body`, with `CLIP` in it replaced by the
 /// address of a GIF of one frame per delay in `delays`.
 fn sprite_window<'a>(cx: &'a mut TestAppContext, delays: &'static [u32], body: &str) -> (Rc<ShellRuntime>, &'a mut gpui::VisualTestContext) {
-    use gpui::{Styled as _, http_client::{AsyncBody, FakeHttpClient, Response}};
+    use gpui::{http_client::{AsyncBody, FakeHttpClient, Response}};
     use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
 
-    struct CachedRoot(gpui::AnyView);
-    impl gpui::Render for CachedRoot {
-        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
-            self.0.clone().cached(gpui::StyleRefinement::default().size_full())
-        }
-    }
     cx.update(herdr_shell::init);
     let mut bytes = Vec::new();
     {
@@ -1624,6 +1627,42 @@ fn a_sprite_keeps_its_place_when_its_window_redraws(cx: &mut TestAppContext) {
         assert_eq!(frame, (before + step) % 6);
         assert!(kept.contains(&frame), "a replayed sprite must not show a tile that was freed");
     }
+}
+
+#[gpui::test]
+fn a_sprite_that_comes_back_never_shows_a_frame_the_clock_is_not_on(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let (_runtime, context) = sprite_window(cx, &[50, 50, 50, 50, 50, 50], "CLIP.sprite().size(20)");
+    settle_frames(context);
+    while sprite_frames(context).1 != 3 {
+        context.executor().advance_clock(Duration::from_millis(10));
+        settle_frames(context);
+    }
+    let view = context.update(|window, cx| window.root::<CachedRoot>().flatten().unwrap().read(cx).0.clone());
+    context.update(|window, cx| {
+        window.replace_root(cx, |_, _| Empty);
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+    settle_frames(context);
+    let source = gpui::Resource::Uri("https://images.example/clip-6.gif".into());
+    assert!(!context.update(|_, cx| cx.image_animation_loaded(&source)), "the frames are dropped once nothing shows them");
+
+    context.update(|window, cx| {
+        window.replace_root(cx, |_, _| CachedRoot(view));
+        window.draw(cx).clear(cx);
+    });
+    let shown = |context: &mut gpui::VisualTestContext| context.update(|window, _| {
+        let drawn: Vec<_> = window.displayed_images().iter().map(|image| image.frame_count()).collect();
+        (drawn, window.animated_image_frames())
+    });
+    assert_eq!(shown(context), (vec![], vec![]), "nothing shows while the frames are decoded");
+    while context.executor().tick() {
+        let (drawn, frames) = shown(context);
+        assert!(drawn.is_empty() && frames.is_empty() || drawn == [6] && frames == [3], "drawn {drawn:?} at {frames:?}");
+    }
+    settle_frames(context);
+    assert_eq!(shown(context), (vec![6], vec![3]));
 }
 
 #[gpui::test]

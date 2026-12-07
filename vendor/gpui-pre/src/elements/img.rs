@@ -513,16 +513,21 @@ impl Element for Img {
                     let corner_radii = style.corner_radii.to_pixels(window.rem_size());
                     let grayscale = self.style.grayscale;
                     if self.synced && !cx.reduce_motion() {
-                        // Asked for only in sight: frames that aren't painted are soon dropped, and
-                        // every later render would decode them again.
-                        let in_sight = !bounds.intersect(&window.content_mask().bounds).is_empty();
-                        let data = if in_sight
-                            && data.has_animation()
-                            && let Some(Ok(animation)) = window.image_asset::<ImageAnimationLoader>(
-                                &AnimationSource(data.clone()),
+                        let data = if data.has_animation() {
+                            // Asked for only in sight: frames that aren't painted are soon dropped, and
+                            // every later render would decode them again.
+                            if bounds.intersect(&window.content_mask().bounds).is_empty() {
+                                return;
+                            }
+                            // Nothing shows until they're decoded: the still image is the first frame,
+                            // which the clock is rarely on.
+                            let Some(Ok(animation)) = window.image_asset::<ImageAnimationLoader>(
+                                &AnimationSource(data),
                                 true,
                                 cx,
-                            ) {
+                            ) else {
+                                return;
+                            };
                             animation
                         } else {
                             data
