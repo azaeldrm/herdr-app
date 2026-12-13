@@ -311,6 +311,8 @@ struct Behavior {
     loops: SmallVec<[Loop; 1]>,
     /// HERDR: `spin(ms)`: an svg turning once every `ms`.
     spin: Option<f64>,
+    /// HERDR: `animate(policy)`: an svg moving through poses, natively.
+    keyframes: Option<gpui::Keyframes>,
     /// HERDR: `sprite()`: an animated image played on the shared clock.
     sprite: bool,
     disabled: bool,
@@ -1773,7 +1775,9 @@ fn materialize_media_component(
             let mut image = gpui::svg().path(path);
             image.style().refine(&refinement);
             image.style().text.color = Some(inherited);
-            if let Some(animation) = svg_animation {
+            if let Some(keyframes) = behavior.keyframes.clone().filter(|_| !checking()) {
+                image = image.with_keyframes(keyframes);
+            } else if let Some(animation) = svg_animation {
                 image = image.with_timed_transformation(animation);
             }
             image.into_any_element()
@@ -3095,6 +3099,9 @@ pub(in crate::materialize) fn resolve_ops(
                     behavior.spin = Some(ms.max(100.0));
                 }
             }
+            SpecOp::Method("animate", args) => {
+                behavior.keyframes = keyframes(args);
+            }
             SpecOp::Method("sprite", _) => {
                 behavior.sprite = true;
             }
@@ -3264,6 +3271,43 @@ fn loop_clock_ms() -> f64 {
 thread_local! {
     static LOOP_WAKES: RefCell<std::collections::HashMap<gpui::EntityId, std::time::Instant>> =
         RefCell::new(std::collections::HashMap::new());
+}
+
+/// HERDR: the poses `animate(policy)` sends: period, delay and frames a second, then ten numbers
+/// a pose (at, x, y, opacity, scale, rotation in degrees, and the curve to the next pose).
+fn keyframes(args: &[Bridged]) -> Option<gpui::Keyframes> {
+    use gpui::{Keyframe, Keyframes, Transformation, point, px, radians, size};
+
+    let numbers: Vec<f64> = args
+        .iter()
+        .map(|arg| match arg {
+            Bridged::Number(number) => Some(*number),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let [period, delay, fps, poses @ ..] = numbers.as_slice() else {
+        return None;
+    };
+    let poses: Vec<Keyframe> = poses
+        .chunks_exact(10)
+        .map(|pose| {
+            let pose: [f32; 10] = std::array::from_fn(|index| pose[index] as f32);
+            let [at, x, y, opacity, scale, rotate, curve @ ..] = pose;
+            Keyframe {
+                at,
+                pose: Transformation::translate(point(px(x), px(y)))
+                    .with_alpha(opacity)
+                    .with_scaling(size(scale, scale))
+                    .with_rotation(radians(rotate.to_radians())),
+                curve,
+            }
+        })
+        .collect();
+    Some(
+        Keyframes::new(checked_milliseconds(*period)?, poses)?
+            .with_delay(checked_milliseconds(*delay)?)
+            .with_max_fps(*fps as f32),
+    )
 }
 
 fn svg_animation(

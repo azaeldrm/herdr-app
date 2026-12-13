@@ -1311,7 +1311,11 @@ Rules:
   an icon once every 900 ms: a ring spinner, e.g.
   `mods/workspace-chrome/spinner.svg`), `image("mods/x/orb.webp").sprite()`
   (plays an animated WebP or GIF without redrawing anything: the cheapest
-  for pictures, and a redraw never restarts it), or `.loop("opacity", { from:
+  for pictures, and a redraw never restarts it),
+  `svg(shape).text_color(t.accent).animate({ period: 2000, keyframes: [{ at: 0,
+  opacity: 0, x: -2 }, { at: 0.5, easing: "ease-in" }, { at: 1, opacity: 0, x: -2 }] })`
+  (moves, fades, scales or turns a one-color svg as cheaply, in the theme's
+  colors; `delay` staggers several), or `.loop("opacity", { from:
   0.4, to: 1, period: 1200 })` (also width, height, left, top), and
   `.transition(...)` for changes. These animations run without your script
   and stop when hidden. An SVG spin or an opacity loop on a plain SVG can
