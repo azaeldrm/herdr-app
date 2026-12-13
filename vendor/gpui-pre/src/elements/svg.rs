@@ -19,6 +19,8 @@ use gpui_util::ResultExt;
 pub struct Svg {
     interactivity: Interactivity,
     transformation: Option<TimedTransformation>,
+    // HERDR: see `with_keyframes`.
+    keyframes: Option<Keyframes>,
     path: Option<SharedString>,
     external_path: Option<SharedString>,
     data: Option<Arc<[u8]>>,
@@ -31,6 +33,7 @@ pub fn svg() -> Svg {
     Svg {
         interactivity: Interactivity::new(),
         transformation: None,
+        keyframes: None,
         path: None,
         external_path: None,
         data: None,
@@ -82,6 +85,15 @@ impl Svg {
     /// starting transformation, so keep its motion close to them.
     pub fn with_timed_transformation(mut self, transformation: TimedTransformation) -> Self {
         self.transformation = Some(transformation);
+        self
+    }
+
+    // HERDR: several poses per period, each with its own curve.
+    /// Like [`Self::with_timed_transformation`], through any number of poses.
+    ///
+    /// With reduced motion the SVG is drawn as if this weren't set.
+    pub fn with_keyframes(mut self, keyframes: Keyframes) -> Self {
+        self.keyframes = Some(keyframes);
         self
     }
 }
@@ -157,10 +169,16 @@ impl Element for Svg {
             |style, window, cx| {
                 let center = bounds.center();
                 let scale_factor = window.scale_factor();
-                let animation = self
-                    .transformation
-                    .filter(|timed| timed.is_animated() && !cx.reduce_motion())
-                    .map(|timed| SpriteAnimation::new(timed, center, scale_factor));
+                let motion = match self.keyframes.clone() {
+                    Some(keyframes) => Some(SpriteMotion::Keyframes(keyframes)),
+                    None => self
+                        .transformation
+                        .filter(|timed| timed.is_animated())
+                        .map(SpriteMotion::Timed),
+                };
+                let animation = motion
+                    .filter(|_| !cx.reduce_motion())
+                    .map(|motion| SpriteAnimation::new(motion, center, scale_factor));
                 // Without an animation, such as with reduced motion, the SVG is
                 // drawn at its starting transformation.
                 let pose = self.transformation.map(|timed| timed.from);
@@ -542,6 +560,131 @@ impl From<Transformation> for TimedTransformation {
     }
 }
 
+// HERDR: keyframed motion, for `Svg::with_keyframes`.
+/// One pose of [`Keyframes`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Keyframe {
+    /// When the pose is reached, as a share of the period, from 0 to 1.
+    pub at: f32,
+    /// The pose.
+    pub pose: Transformation,
+    /// The CSS `cubic-bezier(x1, y1, x2, y2)` curve from this pose to the next.
+    pub curve: [f32; 4],
+}
+
+/// Poses an SVG moves through every period, phase-locked to the app's shared
+/// animation clock, for [`Svg::with_keyframes`]. The last pose is followed by
+/// the first at once, so they should match unless a jump is meant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Keyframes {
+    period: Duration,
+    delay: Duration,
+    poses: Arc<[Keyframe]>,
+    min_frame_interval: Option<Duration>,
+}
+
+impl Keyframes {
+    /// Poses for each `period`. `None` without a period or any pose, or when
+    /// the poses are out of order.
+    pub fn new(period: Duration, poses: impl Into<Arc<[Keyframe]>>) -> Option<Self> {
+        let poses = poses.into();
+        let ordered = poses.windows(2).all(|pair| pair[0].at <= pair[1].at);
+        (!period.is_zero() && !poses.is_empty() && ordered).then_some(Self {
+            period,
+            delay: Duration::ZERO,
+            poses,
+            min_frame_interval: None,
+        })
+    }
+
+    /// Run `delay` behind the clock, so that copies can follow one another.
+    pub fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+
+    /// See [`TimedTransformation::with_max_fps`].
+    pub fn with_max_fps(mut self, max_fps: f32) -> Self {
+        if max_fps.is_finite() && max_fps > 0.0 {
+            self.min_frame_interval = Some(Duration::from_secs_f64(1.0 / max_fps as f64));
+        }
+        self
+    }
+
+    fn at(&self, elapsed: Duration) -> Transformation {
+        let period = self.period.as_nanos();
+        let behind = self.delay.as_nanos() % period;
+        let into = (elapsed.as_nanos() + period - behind) % period;
+        let now = (into as f64 / period as f64) as f32;
+
+        let next = self.poses.partition_point(|keyframe| keyframe.at <= now);
+        let Some(from) = next.checked_sub(1).map(|index| self.poses[index]) else {
+            return self.poses[0].pose;
+        };
+        let Some(to) = self.poses.get(next) else {
+            return from.pose;
+        };
+        let share = cubic_bezier(from.curve, (now - from.at) / (to.at - from.at));
+        let mix = |from: f32, to: f32| from + (to - from) * share;
+        let (from, to) = (from.pose, to.pose);
+        Transformation {
+            scale: size(
+                mix(from.scale.width, to.scale.width),
+                mix(from.scale.height, to.scale.height),
+            ),
+            translate: point(
+                px(mix(from.translate.x.0, to.translate.x.0)),
+                px(mix(from.translate.y.0, to.translate.y.0)),
+            ),
+            rotate: radians(mix(from.rotate.0, to.rotate.0)),
+            alpha: mix(from.alpha, to.alpha).clamp(0., 1.),
+        }
+    }
+}
+
+/// A CSS `cubic-bezier(x1, y1, x2, y2)` at progress `x`.
+fn cubic_bezier([x1, y1, x2, y2]: [f32; 4], x: f32) -> f32 {
+    if x1 == y1 && x2 == y2 {
+        return x;
+    }
+    let axis = |a: f32, b: f32, t: f32| {
+        3. * a * t * (1. - t) * (1. - t) + 3. * b * t * t * (1. - t) + t * t * t
+    };
+    let (mut low, mut high) = (0., 1.);
+    for _ in 0..20 {
+        let middle = (low + high) / 2.;
+        if axis(x1, x2, middle) < x {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    axis(y1, y2, (low + high) / 2.)
+}
+
+/// What moves an animated SVG's sprite.
+#[derive(Clone, Debug)]
+pub(crate) enum SpriteMotion {
+    Timed(TimedTransformation),
+    Keyframes(Keyframes),
+}
+
+impl SpriteMotion {
+    pub(crate) fn at(&self, elapsed: Duration) -> Transformation {
+        match self {
+            Self::Timed(timed) => timed.at(elapsed),
+            Self::Keyframes(keyframes) => keyframes.at(elapsed),
+        }
+    }
+
+    pub(crate) fn min_frame_interval(&self) -> Option<Duration> {
+        match self {
+            Self::Timed(timed) => timed.min_frame_interval(),
+            Self::Keyframes(keyframes) => keyframes.min_frame_interval,
+        }
+    }
+}
+
 enum SvgAsset {}
 
 impl Asset for SvgAsset {
@@ -565,9 +708,9 @@ mod tests {
     use std::{cell::Cell, f32::consts::FRAC_PI_2, rc::Rc, time::Duration};
 
     use crate::{
-        Context, Easing, IntoElement, Render, SpriteAnimationId, Styled, TestAppContext,
+        Context, Easing, IntoElement, Keyframe, Keyframes, Render, SpriteAnimationId, Styled, TestAppContext,
         TimedTransformation, Transformation, VisualTestContext, Window, div, prelude::*, px, red,
-        size, svg,
+        size, svg, point,
     };
 
     const SQUARE_SVG: &[u8] =
@@ -722,6 +865,44 @@ mod tests {
                 Some(Duration::from_millis(50))
             );
         });
+    }
+
+    // HERDR: keyframes.
+    #[test]
+    fn keyframes_hold_ease_and_follow_one_another() {
+        let pose = |x: f32, alpha| Transformation::translate(point(px(x), px(-x))).with_alpha(alpha);
+        let linear = [0., 0., 1., 1.];
+        let frame = |at, pose, curve| Keyframe { at, pose, curve };
+        let poses = vec![
+            frame(0., pose(-8., 0.), linear),
+            frame(0.2, pose(0., 1.), linear),
+            frame(0.5, pose(0., 1.), [0.8, 0., 0.8, 0.2]),
+            frame(0.7, pose(-8., 0.), linear),
+        ];
+        let motion = Keyframes::new(Duration::from_secs(1), poses.clone()).unwrap();
+        let at = |motion: &Keyframes, ms| {
+            let pose = motion.at(Duration::from_millis(ms));
+            (pose.translate.x.0, pose.translate.y.0, pose.alpha)
+        };
+        let near = |a: (f32, f32, f32), b: (f32, f32, f32)| {
+            assert!((a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3 && (a.2 - b.2).abs() < 1e-3, "{a:?} {b:?}");
+        };
+        near(at(&motion, 0), (-8., 8., 0.));
+        near(at(&motion, 100), (-4., 4., 0.5));
+        near(at(&motion, 350), (0., 0., 1.));
+        // CSS's cubic-bezier(.8, 0, .8, .2) has barely started halfway through.
+        assert!(at(&motion, 600).2 > 0.9);
+        near(at(&motion, 850), (-8., 8., 0.));
+        near(at(&motion, 1100), at(&motion, 100));
+
+        let behind = motion.clone().with_delay(Duration::from_millis(80));
+        near(at(&behind, 180), at(&motion, 100));
+        near(at(&behind, 0), at(&motion, 920));
+
+        assert!(Keyframes::new(Duration::ZERO, poses.clone()).is_none());
+        assert!(Keyframes::new(Duration::from_secs(1), vec![]).is_none());
+        let reversed: Vec<_> = poses.into_iter().rev().collect();
+        assert!(Keyframes::new(Duration::from_secs(1), reversed).is_none());
     }
 
     struct CappedView {
