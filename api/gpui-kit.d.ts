@@ -1264,6 +1264,14 @@ declare module "gpui-kit" {
      * Runs natively at about 30 fps, only while drawn. `ms` at least 100.
      */
     spin<Self extends Element>(this: Self, ms: number): Self;
+    /**
+     * Plays an `image` that is an animated WebP or GIF on a clock every view
+     * shares: copies stay in step and a redraw never restarts it. Runs
+     * natively, only while drawn, and redraws nothing for a frame, so many
+     * small ones are cheap. Each frame shows for its own delay (100 ms when
+     * that is under 10), and it loops forever. A still image stays as it is.
+     */
+    sprite<Self extends Element>(this: Self): Self;
 
     /**
      * Which thumb of a range slider a `SliderThumb` is: the one at the start

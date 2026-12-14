@@ -28,6 +28,7 @@ use crate::{
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
+use crate::image_animation::{ImageAnimation, crop_tile};
 use crate::interactive::TouchEvent;
 use anyhow::{Context as _, Result, anyhow};
 use collections::{FxHashMap, FxHashSet};
@@ -1312,6 +1313,12 @@ pub struct Window {
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
+    /// HERDR: When the rendered scene must be presented again for its animated images.
+    image_frame_due: Rc<Cell<Option<Instant>>>,
+    image_frame_timer: Option<(Instant, Task<()>)>,
+    image_frame_changed_at: Option<Instant>,
+    /// Frames the last present replaced, whose tiles go once the next one no longer needs them.
+    replaced_image_frames: Vec<RenderImageParams>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     pub(crate) input_rate_tracker: Rc<RefCell<InputRateTracker>>,
@@ -1362,6 +1369,37 @@ pub(crate) struct InputRateTracker {
 }
 
 const FRAME_INTERVAL_TOLERANCE: Duration = Duration::from_millis(1);
+
+/// HERDR: How much sooner than its shortest delay an animated image may change again, so delays
+/// rounded to whole milliseconds (17, 17, 16) don't hold a frame back.
+const IMAGE_FRAME_TOLERANCE: Duration = Duration::from_millis(1);
+
+/// HERDR: The atlas tile of one frame of `image`, kept until no live scene shows it.
+fn image_tile(
+    atlas: &dyn PlatformAtlas,
+    tiles: &mut FxHashMap<RenderImageParams, (AtlasTile, Option<Arc<RenderImage>>)>,
+    image: &Arc<RenderImage>,
+    frame_index: usize,
+) -> Result<AtlasTile> {
+    let params = RenderImageParams {
+        image_id: image.id,
+        frame_index,
+    };
+    let tile = atlas
+        .get_or_insert_with(params.clone().into(), &mut || {
+            Ok(Some((
+                image.size(frame_index),
+                Cow::Borrowed(
+                    image
+                        .as_bytes(frame_index)
+                        .expect("It's the caller's job to pass a valid frame index"),
+                ),
+            )))
+        })?
+        .expect("Callback above only returns Some");
+    tiles.insert(params, (tile, Some(image.clone())));
+    Ok(tile)
+}
 
 /// Keeps throttled frames on a stable cadence despite callback delivery jitter.
 #[derive(Default)]
@@ -1762,6 +1800,7 @@ impl Window {
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
+        let image_frame_due = Rc::new(Cell::new(None::<Instant>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
 
@@ -1928,6 +1967,7 @@ impl Window {
             let active = active.clone();
             let needs_present = needs_present.clone();
             let scene_animation_interval = scene_animation_interval.clone();
+            let image_frame_due = image_frame_due.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
@@ -1987,7 +2027,11 @@ impl Window {
                 // underclocking, but subject to the same power limits as redraws.
                 let high_rate_input = input_rate_tracker.borrow_mut().is_high_rate();
                 let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
+                let has_image_frame = image_frame_due
+                    .get()
+                    .is_some_and(|due| due <= cx.background_executor().now());
                 let has_demand_besides_animation = invalidator.is_dirty()
+                    || has_image_frame
                     || force_render
                     || has_next_frame_callbacks
                     || request_frame_options.require_presentation
@@ -2080,6 +2124,7 @@ impl Window {
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
                     || scene_animation_interval.get().is_some()
+                    || has_image_frame
                     || high_rate_input;
                 if should_draw {
                     measure("frame duration", || {
@@ -2120,7 +2165,8 @@ impl Window {
                 }
 
                 handle
-                    .update(&mut cx, |_, window, _| {
+                    .update(&mut cx, |_, window, cx| {
+                        window.wake_for_image_frame(cx);
                         if window.invalidator.is_dirty()
                             || !window.next_frame_callbacks.borrow().is_empty()
                             || window.scene_animation_interval.get().is_some()
@@ -2507,6 +2553,10 @@ impl Window {
             hovered,
             needs_present,
             scene_animation_interval,
+            image_frame_due,
+            image_frame_timer: None,
+            image_frame_changed_at: None,
+            replaced_image_frames: Vec::new(),
             input_rate_tracker,
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
@@ -3145,8 +3195,96 @@ impl Window {
     }
 
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
-        let elapsed = cx.background_executor().now() - cx.synced_animation_epoch;
+        let elapsed = Self::animation_clock(cx);
         self.rendered_frame.scene.advance_animations(elapsed);
+        self.advance_image_animations(elapsed, cx);
+    }
+
+    fn animation_clock(cx: &App) -> Duration {
+        cx.background_executor().now() - cx.synced_animation_epoch
+    }
+
+    /// HERDR: Moves the rendered scene's animated images to their current frames, and frees the
+    /// tiles of the frames the present before this one replaced.
+    fn advance_image_animations(&mut self, elapsed: Duration, cx: &App) {
+        let replaced = self
+            .rendered_frame
+            .scene
+            .advance_image_animations(elapsed, |image, frame| {
+                image_tile(&*self.sprite_atlas, &mut self.image_tiles, image, frame).log_err()
+            });
+        if !replaced.is_empty() {
+            self.image_frame_changed_at = Some(cx.background_executor().now());
+            let replaced = replaced
+                .into_iter()
+                .map(|(image, frame_index)| RenderImageParams {
+                    image_id: image.id,
+                    frame_index,
+                })
+                .collect();
+            for params in mem::replace(&mut self.replaced_image_frames, replaced) {
+                let Some((tile, _)) = self.image_tiles.get(&params) else {
+                    continue;
+                };
+                let key = (tile.texture_id, tile.tile_id);
+                let sprites = &self.rendered_frame.scene.polychrome_sprites;
+                if !sprites
+                    .iter()
+                    .any(|sprite| (sprite.tile.texture_id, sprite.tile.tile_id) == key)
+                {
+                    self.image_tiles.remove(&params);
+                    self.sprite_atlas.remove(&params.into());
+                }
+            }
+        }
+        self.schedule_image_frame(elapsed, cx);
+    }
+
+    /// HERDR: Notes when the rendered scene's animated images need the next present. Images that
+    /// change at different moments share one, no sooner after the last change than the fastest of
+    /// them shows a frame.
+    fn schedule_image_frame(&mut self, elapsed: Duration, cx: &App) {
+        let due = self
+            .rendered_frame
+            .scene
+            .next_image_frame(elapsed)
+            .map(|(remaining, shortest)| {
+                let due = cx.synced_animation_epoch + elapsed + remaining;
+                let spacing = shortest.saturating_sub(IMAGE_FRAME_TOLERANCE);
+                self.image_frame_changed_at
+                    .map_or(due, |changed| due.max(changed + spacing))
+            });
+        self.image_frame_due.set(due);
+    }
+
+    /// HERDR: Asks the platform for a frame when the next animated image is due. Nothing is asked
+    /// in between, and a window that gets no frames, such as a hidden one, isn't woken again.
+    fn wake_for_image_frame(&mut self, cx: &mut App) {
+        let Some(due) = self.image_frame_due.get() else {
+            self.image_frame_timer = None;
+            return;
+        };
+        if self
+            .image_frame_timer
+            .as_ref()
+            .is_some_and(|(at, _)| *at == due)
+        {
+            return;
+        }
+        let delay = due.saturating_duration_since(cx.background_executor().now());
+        let handle = self.handle;
+        // Awaited here directly: `BackgroundExecutor::timer` would also wake a worker thread.
+        let timer = cx.background_executor().scheduler_executor().timer(delay);
+        let task = cx.spawn(async move |cx| {
+            timer.await;
+            handle
+                .update(cx, |_, window, _| {
+                    window.platform_window.schedule_frame();
+                    window.invalidator.wake_platform();
+                })
+                .ok();
+        });
+        self.image_frame_timer = Some((due, task));
     }
 
     /// Runs all callbacks scheduled via [`Self::on_next_frame`], returning how many ran.
@@ -3980,6 +4118,13 @@ impl Window {
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
+        // HERDR: A replayed sprite comes back with the tile it was painted with, which may be gone.
+        let animation_clock = Self::animation_clock(cx);
+        self.next_frame
+            .scene
+            .advance_image_animations(animation_clock, |image, frame| {
+                image_tile(&*self.sprite_atlas, &mut self.image_tiles, image, frame).log_err()
+            });
         // HERDR: Cached paint ranges can reuse image sprites without calling paint_image.
         // Retire atlas tiles only after neither live scene references them, and prune idle assets.
         let current_image_tiles: FxHashSet<_> = self
@@ -4053,6 +4198,7 @@ impl Window {
         self.rendered_frame_size = Some((self.viewport_size, self.scale_factor));
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
+        self.schedule_image_frame(animation_clock, cx);
         self.next_frame.clear();
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
@@ -5616,7 +5762,7 @@ impl Window {
 
             self.next_frame.scene.insert_primitive(PolychromeSprite {
                 order: 0,
-                pad: 0,
+                animation: SpriteAnimationId::NONE,
                 grayscale: false.into(),
                 bounds,
                 corner_radii: Default::default(),
@@ -5738,6 +5884,51 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        self.paint_image_sprite(
+            bounds,
+            image_bounds,
+            corner_radii,
+            data,
+            frame_index,
+            false,
+            grayscale,
+        )
+    }
+
+    /// HERDR: Like [`Self::paint_image`], playing an animated image forever on the app's synced
+    /// animation clock. The window moves it to its next frame by presenting the scene again, so
+    /// neither the view nor the window is redrawn for it. A still image is painted as it is.
+    pub fn paint_image_animation(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        grayscale: bool,
+        cx: &App,
+    ) -> Result<()> {
+        let frame = data.timeline().at(Self::animation_clock(cx));
+        self.paint_image_sprite(
+            bounds,
+            image_bounds,
+            corner_radii,
+            data,
+            frame.map_or(0, |(frame, _)| frame),
+            frame.is_some(),
+            grayscale,
+        )
+    }
+
+    fn paint_image_sprite(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        animated: bool,
+        grayscale: bool,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let visible_bounds = bounds.intersect(&image_bounds);
@@ -5754,64 +5945,7 @@ impl Window {
         if visible_bounds_snapped.intersect(&content_mask.bounds).is_empty() {
             return Ok(());
         }
-        let params = RenderImageParams {
-            image_id: data.id,
-            frame_index,
-        };
-
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(params.clone().into(), &mut || {
-                Ok(Some((
-                    data.size(frame_index),
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
-            })?
-            .expect("Callback above only returns Some");
-        self.image_tiles.insert(params, (tile, Some(data)));
-
-        let sub_tile = if visible_bounds == image_bounds {
-            tile
-        } else {
-            let x_offset_ratio =
-                (visible_bounds.origin.x - image_bounds.origin.x) / image_bounds.size.width;
-            let y_offset_ratio =
-                (visible_bounds.origin.y - image_bounds.origin.y) / image_bounds.size.height;
-            let width_ratio = visible_bounds.size.width / image_bounds.size.width;
-            let height_ratio = visible_bounds.size.height / image_bounds.size.height;
-
-            let tile_origin_x = tile.bounds.origin.x.0;
-            let tile_origin_y = tile.bounds.origin.y.0;
-            let tile_width = tile.bounds.size.width.0;
-            let tile_height = tile.bounds.size.height.0;
-
-            let sub_origin_x = tile_origin_x + (x_offset_ratio * tile_width as f32).round() as i32;
-            let sub_origin_y = tile_origin_y + (y_offset_ratio * tile_height as f32).round() as i32;
-            let sub_width = (width_ratio * tile_width as f32).round() as i32;
-            let sub_height = (height_ratio * tile_height as f32).round() as i32;
-
-            let max_x = tile_origin_x + tile_width;
-            let max_y = tile_origin_y + tile_height;
-
-            let clamped_origin_x = sub_origin_x.clamp(tile_origin_x, max_x);
-            let clamped_origin_y = sub_origin_y.clamp(tile_origin_y, max_y);
-            let clamped_width = sub_width.min(max_x - clamped_origin_x).max(0);
-            let clamped_height = sub_height.min(max_y - clamped_origin_y).max(0);
-
-            AtlasTile {
-                bounds: Bounds {
-                    origin: point(
-                        DevicePixels(clamped_origin_x),
-                        DevicePixels(clamped_origin_y),
-                    ),
-                    size: size(DevicePixels(clamped_width), DevicePixels(clamped_height)),
-                },
-                ..tile
-            }
-        };
+        let tile = image_tile(&*self.sprite_atlas, &mut self.image_tiles, &data, frame_index)?;
 
         let content_mask = self.snapped_content_mask();
         let corner_radii = corner_radii
@@ -5819,16 +5953,24 @@ impl Window {
             .scale(self.scale_factor());
         let opacity = self.element_opacity();
 
-        self.next_frame.scene.insert_primitive(PolychromeSprite {
+        let sprite = PolychromeSprite {
             order: 0,
-            pad: 0,
+            animation: SpriteAnimationId::NONE,
             grayscale: grayscale.into(),
             bounds: visible_bounds_snapped,
             content_mask,
             corner_radii,
-            tile: sub_tile,
+            tile: crop_tile(tile, visible_bounds, image_bounds),
             opacity,
-        });
+        };
+        if animated {
+            self.next_frame.scene.insert_animated_image(
+                sprite,
+                ImageAnimation::new(data, visible_bounds, image_bounds, frame_index),
+            );
+        } else {
+            self.next_frame.scene.insert_primitive(sprite);
+        }
         Ok(())
     }
 
@@ -5877,6 +6019,12 @@ impl Window {
             .values()
             .filter_map(|(_, image)| image.clone())
             .collect()
+    }
+
+    /// HERDR: The frame each animated image painted with `paint_image_animation` shows.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn animated_image_frames(&self) -> Vec<usize> {
+        self.rendered_frame.scene.animated_image_frames()
     }
 
     /// HERDR: Returns whether a particular frame is present in the sprite atlas.

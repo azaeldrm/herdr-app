@@ -1,4 +1,4 @@
-use crate::{DevicePixels, Pixels, Result, SharedString, Size, size};
+use crate::{DevicePixels, Pixels, Result, SharedString, Size, image_animation::Timeline, size};
 use smallvec::SmallVec;
 
 use image::{Delay, Frame};
@@ -7,7 +7,7 @@ use std::{
     fmt,
     hash::Hash,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering::SeqCst},
     },
 };
@@ -57,6 +57,7 @@ pub struct RenderImage {
     data: SmallVec<[Arc<Frame>; 1]>,
     animation: Option<Animation>,
     _animation_source: Option<Arc<RenderImage>>,
+    timeline: OnceLock<Timeline>,
 }
 
 struct Animation {
@@ -83,6 +84,7 @@ impl RenderImage {
             data: data.into().into_iter().map(Arc::new).collect(),
             animation: None,
             _animation_source: None,
+            timeline: OnceLock::new(),
         }
     }
 
@@ -184,6 +186,12 @@ impl RenderImage {
         self.frame(frame_index)
             .map(|frame| frame.delay())
             .unwrap_or(Delay::from_numer_denom_ms(100, 1))
+    }
+
+    /// HERDR: When each frame shows, for `Window::paint_image_animation`.
+    pub(crate) fn timeline(&self) -> &Timeline {
+        self.timeline
+            .get_or_init(|| Timeline::new(self.data.iter().map(|frame| frame.delay().into())))
     }
 
     /// Get the number of frames for this image.

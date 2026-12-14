@@ -3324,6 +3324,16 @@ impl App {
             .retain(|key, _| self.loading_assets.contains_key(key));
     }
 
+    /// HERDR: Whether the later frames of the animated image at `source` are decoded, or being so.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn image_animation_loaded(&self, source: &crate::Resource) -> bool {
+        self.cached_asset::<crate::ImgResourceLoader>(source)
+            .and_then(|image| image.ok())
+            .is_some_and(|image| {
+                self.has_asset::<crate::ImageAnimationLoader>(&crate::AnimationSource(image))
+            })
+    }
+
     /// Check whether an asset is present in GPUI's cache (loading or loaded),
     /// without fetching it.
     #[cfg(any(test, feature = "test-support"))]
