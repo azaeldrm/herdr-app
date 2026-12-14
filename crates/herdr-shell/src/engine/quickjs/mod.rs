@@ -6163,6 +6163,46 @@ globalThis.__gpui = (() => {
     return this;
   };
 
+  // HERDR: an svg moving through poses, natively.
+  const __curves = {
+    linear: [0, 0, 1, 1],
+    "ease-in": [0.42, 0, 1, 1],
+    "ease-out": [0, 0, 0.58, 1],
+    "ease-in-out": [0.42, 0, 0.58, 1],
+  };
+  methods.animate = function (options) {
+    const policy = options ?? {};
+    const period = finiteDuration(policy.period ?? 1000, "animate period");
+    if (period < 100) throw new RangeError("animate period must be at least 100 milliseconds");
+    const delay = finiteDuration(policy.delay ?? 0, "animate delay");
+    const fps = finitePositive(policy.fps ?? 30, "animate fps");
+    const poses = policy.keyframes;
+    if (!Array.isArray(poses) || poses.length < 2 || poses.length > 32) {
+      throw new TypeError("animate(policy) needs 2 to 32 keyframes");
+    }
+    const numbers = [period, delay, fps];
+    let last = 0;
+    for (const pose of poses) {
+      const at = finiteNonNegative(pose?.at, "keyframe at");
+      if (at > 1 || at < last) throw new RangeError("keyframes need at from 0 to 1, in order");
+      last = at;
+      const curve = Array.isArray(pose.easing) ? pose.easing : __curves[pose.easing ?? "linear"];
+      if (curve?.length !== 4 || !curve.every(Number.isFinite) || [curve[0], curve[2]].some(x => x < 0 || x > 1)) {
+        throw new TypeError(
+          "keyframe easing must be linear, ease-in, ease-out, ease-in-out or [x1, y1, x2, y2]; got " +
+            JSON.stringify(pose.easing),
+        );
+      }
+      const values = [pose.x ?? 0, pose.y ?? 0, pose.opacity ?? 1, pose.scale ?? 1, pose.rotate ?? 0];
+      if (!values.every(Number.isFinite)) {
+        throw new TypeError("keyframe x, y, opacity, scale and rotate must be finite numbers");
+      }
+      numbers.push(at, ...values, ...curve);
+    }
+    __apply(this.__id, "animate", numbers);
+    return this;
+  };
+
   // HERDR: an animated image played on the clock every view shares, natively.
   methods.sprite = function () {
     __apply(this.__id, "sprite", []);
@@ -8622,6 +8662,7 @@ impl ShellRuntime {
             | "frames"
             | "spin"
             | "sprite"
+            | "animate"
             | "loop" => {
                 let bridged = args.values(method)?;
                 let name = match method {
@@ -8680,6 +8721,7 @@ impl ShellRuntime {
                     "frames" => "frames",
                     "spin" => "spin",
                     "sprite" => "sprite",
+                    "animate" => "animate",
                     "loop" => "loop",
                     "href" => "href",
                     "drag_paths" => "drag_paths",

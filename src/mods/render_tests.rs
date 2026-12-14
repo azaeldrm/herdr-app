@@ -1644,7 +1644,7 @@ fn sprite_window<'a>(cx: &'a mut TestAppContext, delays: &'static [u32], body: &
     let staged = Staged::new();
     let body = body.replace("CLIP", &format!("image('https://images.example/clip-{}.gif')", delays.len()));
     std::fs::write(staged.0.join("main.js"), format!(
-        "import {{ View, image, div }} from 'gpui-kit'; export default class Demo extends View {{ render() {{ return {body}; }} }}"
+        "import {{ View, image, svg, div }} from 'gpui-kit'; export default class Demo extends View {{ render() {{ return {body}; }} }}"
     )).unwrap();
     let runtime = ShellRuntime::new_isolated().unwrap();
     let context = cx.add_empty_window();
@@ -1782,6 +1782,22 @@ fn sprites_out_of_sight_still_or_with_reduced_motion_ask_for_no_frames(cx: &mut 
         context.executor().advance_clock(Duration::from_millis(500));
         assert_eq!(settle_frames(context), 0, "{body}");
     }
+}
+
+#[gpui::test]
+fn an_svg_moves_through_its_keyframes_without_rebuilding_its_view(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let body = "svg('frame/icons/close.svg').size(20).text_color('#ff0000').animate({ period: 1000, delay: 80, keyframes: [
+        { at: 0, opacity: 0, x: -2, easing: [0.2, 0.8, 0.2, 1] }, { at: 0.2 }, { at: 1, opacity: 0, easing: 'ease-in' }] })";
+    let (runtime, context) = sprite_window(cx, &[20], body);
+    context.run_until_parked();
+    let built = runtime.read_metrics().materializations();
+    for _ in 0..40 {
+        context.executor().advance_clock(Duration::from_millis(50));
+        context.run_until_parked();
+        context.simulate_scheduled_frame();
+    }
+    assert_eq!(runtime.read_metrics().materializations(), built, "a pose must not build the view");
 }
 
 #[gpui::test]

@@ -311,6 +311,8 @@ struct Behavior {
     loops: SmallVec<[Loop; 1]>,
     /// HERDR: `spin(ms)`: an svg turning once every `ms`.
     spin: Option<f64>,
+    /// HERDR: `animate(policy)`: an svg moving through poses, natively.
+    keyframes: Option<SvgKeyframes>,
     /// HERDR: `sprite()`: an animated image played on the shared clock.
     sprite: bool,
     disabled: bool,
@@ -1773,7 +1775,9 @@ fn materialize_media_component(
             let mut image = gpui::svg().path(path);
             image.style().refine(&refinement);
             image.style().text.color = Some(inherited);
-            if let Some(animation) = svg_animation {
+            if let Some(keyframes) = behavior.keyframes.clone().filter(|_| !checking()) {
+                image = image.with_pose_at(keyframes.fps, move |elapsed| keyframes.at(elapsed));
+            } else if let Some(animation) = svg_animation {
                 image = image.with_timed_transformation(animation);
             }
             image.into_any_element()
@@ -3095,6 +3099,9 @@ pub(in crate::materialize) fn resolve_ops(
                     behavior.spin = Some(ms.max(100.0));
                 }
             }
+            SpecOp::Method("animate", args) => {
+                behavior.keyframes = keyframes(args);
+            }
             SpecOp::Method("sprite", _) => {
                 behavior.sprite = true;
             }
@@ -3264,6 +3271,83 @@ fn loop_clock_ms() -> f64 {
 thread_local! {
     static LOOP_WAKES: RefCell<std::collections::HashMap<gpui::EntityId, std::time::Instant>> =
         RefCell::new(std::collections::HashMap::new());
+}
+
+/// HERDR: `animate(policy)`: gpui-kit's keyframes on the clock every svg shares.
+#[derive(Clone)]
+struct SvgKeyframes {
+    period: Duration,
+    delay: Duration,
+    fps: f32,
+    poses: gpui_base::Keyframes<SvgPose>,
+}
+
+/// x, y, opacity, scale and rotation in degrees.
+#[derive(Clone, Copy)]
+struct SvgPose([f32; 5]);
+
+impl gpui_base::Interpolate for SvgPose {
+    fn interpolate(&self, target: &Self, progress: f32) -> Self {
+        Self(std::array::from_fn(|ix| self.0[ix] + (target.0[ix] - self.0[ix]) * progress))
+    }
+}
+
+impl SvgKeyframes {
+    fn pose(&self, elapsed: Duration) -> SvgPose {
+        let period = self.period.as_nanos();
+        let into = (elapsed.as_nanos() + period - self.delay.as_nanos() % period) % period;
+        self.poses.sample((into as f64 / period as f64) as f32)
+    }
+
+    fn at(&self, elapsed: Duration) -> gpui::Transformation {
+        use gpui::{Transformation, point, px, radians, size};
+
+        let SvgPose([x, y, opacity, scale, rotate]) = self.pose(elapsed);
+        Transformation::translate(point(px(x), px(y)))
+            .with_alpha(opacity.clamp(0.0, 1.0))
+            .with_scaling(size(scale, scale))
+            .with_rotation(radians(rotate.to_radians()))
+    }
+}
+
+/// HERDR: what `animate(policy)` sends: period, delay and frames a second, then ten numbers a
+/// pose (at, x, y, opacity, scale, rotation in degrees, and the curve to the next pose).
+fn keyframes(args: &[Bridged]) -> Option<SvgKeyframes> {
+    use gpui_base::{Easing, Keyframe, Keyframes};
+
+    let numbers: Vec<f64> = args
+        .iter()
+        .map(|arg| match arg {
+            Bridged::Number(number) => Some(*number),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let [period, delay, fps, poses @ ..] = numbers.as_slice() else {
+        return None;
+    };
+    let mut frames = poses
+        .chunks_exact(10)
+        .map(|pose| {
+            let pose: [f32; 10] = std::array::from_fn(|index| pose[index] as f32);
+            let [at, x, y, opacity, scale, rotate, x1, y1, x2, y2] = pose;
+            let easing = Easing::cubic_bezier(x1, y1, x2, y2).ok()?;
+            Some(Keyframe::new(at, SvgPose([x, y, opacity, scale, rotate])).ease(easing))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // gpui-kit wants poses at 0 and 1: the first and last hold until there.
+    let (first, last) = (frames.first()?.clone(), frames.last()?.clone());
+    if first.offset > 0.0 {
+        frames.insert(0, Keyframe::new(0.0, first.value));
+    }
+    if last.offset < 1.0 {
+        frames.push(Keyframe::new(1.0, last.value));
+    }
+    Some(SvgKeyframes {
+        period: checked_milliseconds(*period).filter(|period| !period.is_zero())?,
+        delay: checked_milliseconds(*delay)?,
+        fps: *fps as f32,
+        poses: Keyframes::try_new(frames).ok()?,
+    })
 }
 
 fn svg_animation(
@@ -4022,6 +4106,47 @@ fn apply_behavior(behavior: &mut Behavior, name: &str, args: &[Bridged]) {
         "open_delay" => behavior.open_delay = milliseconds(args),
         "close_delay" => behavior.close_delay = milliseconds(args),
         _ => tracing::error!("unhandled component method `{name}` reached materialize"),
+    }
+}
+
+#[cfg(test)]
+mod svg_keyframes_tests {
+    use super::*;
+
+    #[test]
+    fn svg_keyframes_hold_ease_and_follow_one_another() {
+        let animate = |delay: f64, poses: &[[f64; 10]]| {
+            let numbers = [1000.0, delay, 30.0].into_iter().chain(poses.concat());
+            keyframes(&numbers.map(Bridged::Number).collect::<Vec<_>>())
+        };
+        // Neither the first pose nor the last is at an end of the period.
+        let poses = [
+            [0.1, -8.0, 8.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+            [0.3, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+            [0.5, 0.0, 0.0, 1.0, 1.0, 0.0, 0.8, 0.0, 0.8, 0.2],
+            [0.7, -8.0, 8.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+        ];
+        let motion = animate(0.0, &poses).unwrap();
+        let at = |motion: &SvgKeyframes, ms| motion.pose(Duration::from_millis(ms)).0;
+        let near = |a: [f32; 5], b: [f32; 5]| {
+            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3), "{a:?} {b:?}");
+        };
+        let away = [-8.0, 8.0, 0.0, 1.0, 0.0];
+        near(at(&motion, 50), away);
+        near(at(&motion, 200), [-4.0, 4.0, 0.5, 1.0, 0.0]);
+        near(at(&motion, 400), [0.0, 0.0, 1.0, 1.0, 0.0]);
+        // CSS's cubic-bezier(.8, 0, .8, .2) has barely started halfway through.
+        assert!(at(&motion, 600)[2] > 0.9);
+        near(at(&motion, 850), away);
+        near(at(&motion, 1200), at(&motion, 200));
+
+        let behind = animate(80.0, &poses).unwrap();
+        near(at(&behind, 280), at(&motion, 200));
+        near(at(&behind, 0), at(&motion, 920));
+
+        assert!(animate(0.0, &[]).is_none());
+        let reversed: Vec<_> = poses.into_iter().rev().collect();
+        assert!(animate(0.0, &reversed).is_none());
     }
 }
 

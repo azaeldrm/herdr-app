@@ -853,6 +853,7 @@ export default class KitchenSink extends View {
           .h(32)
           .gap(4)
           .child(svg("icon.svg").size(16).spin(1200))
+          .child(svg("icon.svg").size(16).animate({ period: 2000, delay: 80, keyframes: [{ at: 0, opacity: 0, x: -2, easing: [0.2, 0.8, 0.2, 1] }, { at: 0.2 }, { at: 1, opacity: 0, scale: 0.9, rotate: 10 }] }))
           .child(image("pixel.png").size(16).sprite())
           .child(image("pixel.png").size(16).loop("opacity", { from: 0.5, to: 1, period: 1000 }))
           .child(div().frames(["-", "\\", "|", "/"], 100))
