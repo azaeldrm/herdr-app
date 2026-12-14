@@ -3,6 +3,7 @@ use std::{
     fs,
     hash::{Hash, Hasher},
     path::Path,
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
@@ -19,6 +20,8 @@ use gpui_util::ResultExt;
 pub struct Svg {
     interactivity: Interactivity,
     transformation: Option<TimedTransformation>,
+    // HERDR: see `with_pose_at`.
+    motion: Option<SpriteMotion>,
     path: Option<SharedString>,
     external_path: Option<SharedString>,
     data: Option<Arc<[u8]>>,
@@ -31,6 +34,7 @@ pub fn svg() -> Svg {
     Svg {
         interactivity: Interactivity::new(),
         transformation: None,
+        motion: None,
         path: None,
         external_path: None,
         data: None,
@@ -82,6 +86,24 @@ impl Svg {
     /// starting transformation, so keep its motion close to them.
     pub fn with_timed_transformation(mut self, transformation: TimedTransformation) -> Self {
         self.transformation = Some(transformation);
+        self
+    }
+
+    // HERDR: motion worked out by the caller.
+    /// Like [`Self::with_timed_transformation`], with `pose_at` giving the
+    /// transformation at each time since the animation clock started. It runs
+    /// before a present, at most `max_fps` times a second, without redrawing.
+    ///
+    /// With reduced motion the SVG is drawn as if this weren't set.
+    pub fn with_pose_at(
+        mut self,
+        max_fps: f32,
+        pose_at: impl Fn(Duration) -> Transformation + 'static,
+    ) -> Self {
+        self.motion = Some(SpriteMotion::Custom {
+            pose_at: Rc::new(pose_at),
+            min_frame_interval: Duration::try_from_secs_f32(1.0 / max_fps).unwrap_or_default(),
+        });
         self
     }
 }
@@ -157,10 +179,14 @@ impl Element for Svg {
             |style, window, cx| {
                 let center = bounds.center();
                 let scale_factor = window.scale_factor();
-                let animation = self
-                    .transformation
-                    .filter(|timed| timed.is_animated() && !cx.reduce_motion())
-                    .map(|timed| SpriteAnimation::new(timed, center, scale_factor));
+                let motion = self.motion.clone().or_else(|| {
+                    self.transformation
+                        .filter(|timed| timed.is_animated())
+                        .map(SpriteMotion::Timed)
+                });
+                let animation = motion
+                    .filter(|_| !cx.reduce_motion())
+                    .map(|motion| SpriteAnimation::new(motion, center, scale_factor));
                 // Without an animation, such as with reduced motion, the SVG is
                 // drawn at its starting transformation.
                 let pose = self.transformation.map(|timed| timed.from);
@@ -539,6 +565,42 @@ impl From<Transformation> for TimedTransformation {
         Self::new(Duration::ZERO)
             .from(transformation)
             .to(transformation)
+    }
+}
+
+// HERDR: what moves an animated SVG's sprite.
+#[derive(Clone)]
+pub(crate) enum SpriteMotion {
+    Timed(TimedTransformation),
+    /// See [`Svg::with_pose_at`].
+    Custom {
+        pose_at: Rc<dyn Fn(Duration) -> Transformation>,
+        min_frame_interval: Duration,
+    },
+}
+
+impl SpriteMotion {
+    pub(crate) fn at(&self, elapsed: Duration) -> Transformation {
+        match self {
+            Self::Timed(timed) => timed.at(elapsed),
+            Self::Custom { pose_at, .. } => pose_at(elapsed),
+        }
+    }
+
+    pub(crate) fn min_frame_interval(&self) -> Option<Duration> {
+        match self {
+            Self::Timed(timed) => timed.min_frame_interval(),
+            Self::Custom { min_frame_interval, .. } => Some(*min_frame_interval),
+        }
+    }
+}
+
+impl std::fmt::Debug for SpriteMotion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timed(timed) => f.debug_tuple("Timed").field(timed).finish(),
+            Self::Custom { .. } => f.write_str("Custom(..)"),
+        }
     }
 }
 

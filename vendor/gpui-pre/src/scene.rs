@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
-    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
+    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, SpriteMotion,
     bounds_tree::BoundsTree,
 };
 use smallvec::SmallVec;
@@ -108,7 +108,7 @@ impl Scene {
             .iter()
             .map(|animation| {
                 animation
-                    .transformation
+                    .motion
                     .min_frame_interval()
                     .unwrap_or_default()
             })
@@ -122,7 +122,7 @@ impl Scene {
             let Some(sprite) = self.monochrome_sprites.get_mut(animation.sprite_index) else {
                 continue;
             };
-            let pose = animation.transformation.at(elapsed);
+            let pose = animation.motion.at(elapsed);
             sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
@@ -292,7 +292,7 @@ impl Scene {
                         && let Some(animation) =
                             prev_scene.animations.get(sprite.animation.0 as usize)
                     {
-                        self.insert_animated_sprite(*sprite, *animation);
+                        self.insert_animated_sprite(*sprite, animation.clone());
                     } else {
                         self.insert_primitive(primitive.clone());
                     }
@@ -1092,11 +1092,11 @@ impl Default for SpriteAnimationId {
     }
 }
 
-/// A [`TimedTransformation`] the window applies to a sprite right before
+/// A [`SpriteMotion`] the window applies to a sprite right before
 /// every present, so the scene can be presented again without being redrawn.
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct SpriteAnimation {
-    transformation: TimedTransformation,
+    motion: SpriteMotion,
     center: Point<Pixels>,
     scale_factor: f32,
     base_color: Hsla,
@@ -1105,12 +1105,12 @@ pub(crate) struct SpriteAnimation {
 
 impl SpriteAnimation {
     pub(crate) fn new(
-        transformation: TimedTransformation,
+        motion: SpriteMotion,
         center: Point<Pixels>,
         scale_factor: f32,
     ) -> Self {
         Self {
-            transformation,
+            motion,
             center,
             scale_factor,
             base_color: Hsla::default(),
