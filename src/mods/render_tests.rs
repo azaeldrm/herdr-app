@@ -1613,6 +1613,42 @@ fn animated_images_advance_with_explicit_and_implicit_ids(cx: &mut TestAppContex
     }
 }
 
+struct CachedRoot(gpui::AnyView);
+
+impl gpui::Render for CachedRoot {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::Styled as _;
+        self.0.clone().cached(gpui::StyleRefinement::default().size_full())
+    }
+}
+
+#[gpui::test]
+fn an_svg_moves_through_its_keyframes_without_rebuilding_its_view(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let body = "svg('frame/icons/close.svg').size(20).text_color('#ff0000').animate({ period: 1000, delay: 80, keyframes: [
+        { at: 0, opacity: 0, x: -2, easing: [0.2, 0.8, 0.2, 1] }, { at: 0.2 }, { at: 1, opacity: 0, easing: 'ease-in' }] })";
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    std::fs::write(staged.0.join("main.js"), format!(
+        "import {{ View, svg }} from 'gpui-kit'; export default class Demo extends View {{ render() {{ return {body}; }} }}"
+    )).unwrap();
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let context = cx.add_empty_window();
+    let view = context.update(|window, cx| runtime.try_load(&staged.0, window, cx).unwrap().read(cx).content().clone());
+    context.update(|window, cx| {
+        window.replace_root(cx, |_, _| CachedRoot(view));
+        window.activate_window();
+    });
+    context.run_until_parked();
+    let built = runtime.read_metrics().materializations();
+    for _ in 0..40 {
+        context.executor().advance_clock(Duration::from_millis(50));
+        context.run_until_parked();
+        context.simulate_scheduled_frame();
+    }
+    assert_eq!(runtime.read_metrics().materializations(), built, "a pose must not build the view");
+}
+
 #[gpui::test]
 fn settings_keep_notes_in_the_whats_new_window(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);

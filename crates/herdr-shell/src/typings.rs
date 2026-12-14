@@ -1940,6 +1940,14 @@ const ELEMENT_METHODS: &str = r#"    /**
      * Runs natively at about 30 fps, only while drawn. `ms` at least 100.
      */
     spin<Self extends Element>(this: Self, ms: number): Self;
+    /**
+     * Moves an `svg` through `keyframes` every `period` ms, forever. Runs
+     * natively, only while drawn, and redraws nothing for a frame. Every one
+     * shares a clock, so `delay` makes copies follow one another. The svg keeps
+     * its `text_color`, which can change with the theme, and its place in the
+     * layout. With reduced motion it stays still, as without `animate`.
+     */
+    animate<Self extends Element>(this: Self, policy: import("gpui-shell").AnimatePolicy): Self;
 
     /**
      * Which thumb of a range slider a `SliderThumb` is: the one at the start
@@ -2100,6 +2108,31 @@ const SHELL_TYPES: &str = r#"  /** A path coordinate in pixels or as a percentag
     period?: number;
     /** Default ease-in-out. */
     easing?: MotionEasing;
+  }
+  export interface AnimatePolicy {
+    /** Milliseconds for all the keyframes; default 1000, at least 100. */
+    period?: number;
+    /** Milliseconds this one runs behind the shared clock; default 0. */
+    delay?: number;
+    /** Most frames a second; default 30. */
+    fps?: number;
+    /** 2 to 32 poses, in order. The last is held to the end of the period. */
+    keyframes: AnimateKeyframe[];
+  }
+  export interface AnimateKeyframe {
+    /** When the pose is reached, as a share of the period, 0 to 1. */
+    at: number;
+    /** Pixels right and down of the svg's place; default 0. */
+    x?: number;
+    y?: number;
+    /** 0 to 1, over the color's own; default 1. */
+    opacity?: number;
+    /** About the svg's center; default 1. */
+    scale?: number;
+    /** Degrees clockwise about the svg's center; default 0. */
+    rotate?: number;
+    /** How it moves on to the next pose: a name or CSS's cubic-bezier numbers; default linear. */
+    easing?: MotionEasing | [x1: number, y1: number, x2: number, y2: number];
   }
   export interface SpringPolicy {
     /** Approximate response period in milliseconds. */
@@ -4241,6 +4274,7 @@ mod tests {
         "frames",
         "loop",
         "spin",
+        "animate",
         "hover",
         "active",
         "focus",
